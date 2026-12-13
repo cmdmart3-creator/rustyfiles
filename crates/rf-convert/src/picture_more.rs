@@ -178,6 +178,9 @@ pub fn read_deep(path: &Path) -> Option<Deep> {
     }
     let reader = image::ImageReader::new(BufReader::new(std::fs::File::open(path).ok()?)).with_guessed_format().ok()?;
     let mut decoder = reader.into_decoder().ok()?;
+    // (the picture's buffer is reserved against the reader's own limit first, as `ImageReader::decode` does and `into_decoder` does
+    // not: a damaged header's size went straight to `from_decoder`'s allocation, and a failed allocation ends the process)
+    image::Limits::default().reserve(decoder.total_bytes()).ok()?;
     if !matches!(decoder.color_type(), ColorType::L16 | ColorType::La16 | ColorType::Rgb16 | ColorType::Rgba16) {
         return None;
     }
@@ -507,6 +510,33 @@ mod tests {
         std::fs::write(dir.join("eight.png"), eight).unwrap();
         assert!(read_deep(&dir.join("eight.png")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A damaged 16-bit TIFF whose header claims a picture 2,147,483,647 pixels wide (171 GB) is refused, and the process is still
+    /// there. Before, `from_decoder` asked for those bytes at once, the allocation failed and the process ended.
+    #[test]
+    fn a_tiff_whose_header_claims_a_huge_picture_is_refused() {
+        let deep = Deep { width: 20, height: 10, rgba16: vec![40_000; 20 * 10 * 4] };
+        let mut bytes = encode_deep(&deep, PictureFormat::Tiff, &PictureOptions::default(), None).unwrap();
+        assert_eq!(&bytes[..4], b"II\x2a\0");
+        let ifd = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let n = u16::from_le_bytes([bytes[ifd], bytes[ifd + 1]]) as usize;
+        let mut patched = 0;
+        for e in (0..n).map(|k| ifd + 2 + k * 12) {
+            // ImageWidth, written again as a LONG
+            if u16::from_le_bytes([bytes[e], bytes[e + 1]]) == 256 {
+                bytes[e + 2..e + 4].copy_from_slice(&4u16.to_le_bytes());
+                bytes[e + 4..e + 8].copy_from_slice(&1u32.to_le_bytes());
+                bytes[e + 8..e + 12].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+                patched += 1;
+            }
+        }
+        assert_eq!(patched, 1);
+        let path = std::env::temp_dir().join(format!("rf-convert-huge-{}.tif", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let back = read_deep(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(back.is_none());
     }
 
     #[test]

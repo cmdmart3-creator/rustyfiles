@@ -164,6 +164,13 @@ fn with_image_crate_oriented(
         return Ok(Decoded { source: DecodedSource::Image, frames, orientation: 1, exif: Vec::new(), width, height });
     }
     let mut dec = reader.into_decoder()?;
+    // WHY. `into_decoder` hands the reader's limits to the decoder but does not reserve the picture's buffer against them, as
+    // `ImageReader::decode` does: `from_decoder` then asks for as many bytes as the file's header claims. A damaged header of a few
+    // KB claimed hundreds of GB (a BMP 318 GB, a TIFF 198 GB), the allocation failed and the process ended, in every build and
+    // past any `catch_unwind`. That was rustyfiles itself for a list thumbnail the shell could not make, and for Convert. The
+    // same check as `decode` (512 MiB): a picture over it goes on to the next reader (WIC in `decode_full_with_orientation`), as a
+    // format this crate does not read does.
+    image::Limits::default().reserve(dec.total_bytes())?;
     let (orientation, exif) = dec.exif_metadata().ok().flatten().map(|r| exif_fields(&r, default_orientation)).unwrap_or((default_orientation, Vec::new()));
     let img = orient(DynamicImage::from_decoder(dec)?, orientation);
     let (width, height) = (img.width(), img.height());
@@ -927,6 +934,26 @@ mod tests {
         let decoded = raw_embedded_jpeg(&broken, 8192, 6).unwrap();
         assert_eq!(decoded.source, DecodedSource::EmbeddedJpeg);
         assert_eq!((decoded.width, decoded.height, decoded.orientation), (original.height, original.width, 6));
+    }
+
+    /// A damaged BMP of 70 bytes whose header claims 60,000 x 2,000,000,000 pixels (a top-down picture: its height is negative,
+    /// which the crate's limit on each side does not see) is refused instead of ending the process (see `with_image_crate_oriented`).
+    #[test]
+    fn a_header_claiming_a_huge_picture_is_refused() {
+        let mut bmp = b"BM".to_vec();
+        for v in [70u32, 0, 54, 40] {
+            bmp.extend(v.to_le_bytes());
+        }
+        bmp.extend(60_000i32.to_le_bytes());
+        bmp.extend((-2_000_000_000i32).to_le_bytes());
+        bmp.extend(1u16.to_le_bytes());
+        bmp.extend(24u16.to_le_bytes());
+        for v in [0u32, 16, 2835, 2835, 0, 0] {
+            bmp.extend(v.to_le_bytes());
+        }
+        bmp.extend([30, 20, 10, 30, 20, 10, 0, 0].repeat(2));
+        assert_eq!(bmp.len(), 70);
+        assert!(with_image_crate(&bmp, 256).is_err());
     }
 
     #[test]
